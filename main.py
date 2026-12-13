@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 import requests
 import telebot
+from telebot.apihelper import ApiTelegramException
 from flask import Flask, jsonify
 
 
@@ -19,10 +20,7 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
-    format=(
-        "%(asctime)s | %(levelname)s | "
-        "%(name)s | %(message)s"
-    ),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 
 logger = logging.getLogger("teu_elite_bot")
@@ -43,28 +41,17 @@ CERTVIET_API_URL = (
     or "https://certviet.vn/api"
 ).strip()
 
-CERTVIET_API_METHOD = "GET"
-
 try:
     API_TIMEOUT = max(
-        3,
-        min(60, int(os.getenv("API_TIMEOUT", "15"))),
+        3, min(60, int(os.getenv("API_TIMEOUT", "15")))
     )
 except (TypeError, ValueError):
     API_TIMEOUT = 15
 
-try:
-    WATCHDOG_INTERVAL = max(
-        2,
-        min(30, int(os.getenv("WATCHDOG_INTERVAL", "5"))),
-    )
-except (TypeError, ValueError):
-    WATCHDOG_INTERVAL = 5
 
-
-def parse_allowed_users() -> set[int]:
+def parse_allowed_users():
     raw = os.getenv("BALANCE_ALLOWED_USER_IDS", "")
-    result: set[int] = set()
+    result = set()
 
     for item in raw.split(","):
         item = item.strip()
@@ -75,9 +62,7 @@ def parse_allowed_users() -> set[int]:
         try:
             result.add(int(item))
         except ValueError:
-            logger.warning(
-                "Ignoring invalid Telegram user ID."
-            )
+            logger.warning("Ignoring invalid Telegram user ID.")
 
     return result
 
@@ -88,27 +73,17 @@ BALANCE_ALLOWED_USER_IDS = parse_allowed_users()
 def validate_api_url():
     parsed = urlparse(CERTVIET_API_URL)
 
-    if parsed.scheme not in ("http", "https"):
-        raise RuntimeError(
-            "CERTVIET_API_URL must use HTTP or HTTPS."
-        )
-
-    if not parsed.netloc:
-        raise RuntimeError(
-            "CERTVIET_API_URL is invalid."
-        )
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise RuntimeError("CERTVIET_API_URL is invalid.")
 
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing.")
 
-if not BALANCE_ALLOWED_USER_IDS:
-    logger.warning(
-        "BALANCE_ALLOWED_USER_IDS is empty; "
-        "/balance is disabled."
-    )
-
 validate_api_url()
+
+if not BALANCE_ALLOWED_USER_IDS:
+    logger.warning("/balance disabled: no authorized user IDs.")
 
 bot = telebot.TeleBot(
     BOT_TOKEN,
@@ -134,7 +109,7 @@ def get_http_session():
         session = requests.Session()
         session.headers.update({
             "Accept": "application/json",
-            "User-Agent": "TEU-ELITE-BOT/2.2.2",
+            "User-Agent": "TEU-ELITE-BOT/2.3.0",
         })
         _thread_local.session = session
 
@@ -142,16 +117,15 @@ def get_http_session():
 
 
 # ==================================================
-# 4. POLLING STATE
+# 4. TELEGRAM POLLING
 # ==================================================
 
-polling_lock = threading.Lock()
-watchdog_lock = threading.Lock()
-
 polling_thread = None
-watchdog_thread = None
+polling_lock = threading.Lock()
 
 stop_event = threading.Event()
+auth_failed_event = threading.Event()
+telegram_authenticated_event = threading.Event()
 
 
 def is_polling_alive():
@@ -161,11 +135,42 @@ def is_polling_alive():
     )
 
 
-def polling_loop():
+def telegram_polling_loop():
     logger.info("Telegram polling thread started.")
+
+    # Kiểm tra token trước khi polling
+    try:
+        me = bot.get_me()
+
+        telegram_authenticated_event.set()
+
+        logger.info(
+            "Telegram authentication successful. "
+            "Username: @%s | Bot ID: %s",
+            me.username,
+            me.id,
+        )
+
+    except ApiTelegramException as exc:
+        if getattr(exc, "error_code", None) == 401:
+            auth_failed_event.set()
+            logger.critical(
+                "Telegram authentication failed: HTTP 401. "
+                "Check BOT_TOKEN in Render Environment."
+            )
+            return
+
+        logger.exception("Telegram authentication API error.")
+        return
+
+    except Exception:
+        logger.exception("Telegram connection check failed.")
+        return
 
     while not stop_event.is_set():
         try:
+            logger.info("Starting Telegram polling.")
+
             bot.infinity_polling(
                 skip_pending=False,
                 timeout=30,
@@ -175,83 +180,54 @@ def polling_loop():
 
             if not stop_event.is_set():
                 logger.warning(
-                    "Telegram polling stopped unexpectedly."
+                    "Telegram polling returned unexpectedly."
                 )
 
-        except Exception:
-            if not stop_event.is_set():
-                logger.exception(
-                    "Telegram polling failed with full traceback."
+        except ApiTelegramException as exc:
+            if getattr(exc, "error_code", None) == 401:
+                auth_failed_event.set()
+                logger.critical(
+                    "Telegram returned HTTP 401. "
+                    "Polling stopped."
                 )
+                return
+
+            logger.exception("Telegram API polling error.")
+
+        except Exception:
+            logger.exception("Unexpected polling error.")
 
         if stop_event.is_set():
             break
 
-        logger.info(
-            "Retrying Telegram polling in 5 seconds."
-        )
+        logger.info("Retrying polling in 5 seconds.")
         stop_event.wait(5)
 
     logger.info("Telegram polling thread exited.")
 
 
-def start_polling_thread_locked():
+def start_polling():
     global polling_thread
 
-    if is_polling_alive():
-        return
-
-    polling_thread = threading.Thread(
-        target=polling_loop,
-        name="telegram-polling",
-        daemon=True,
-    )
-
-    polling_thread.start()
-
-    logger.info("Telegram polling thread launched.")
-
-
-def watchdog_loop():
-    logger.info(
-        "Telegram watchdog started. Interval: %s seconds.",
-        WATCHDOG_INTERVAL,
-    )
-
-    while not stop_event.is_set():
-        stop_event.wait(WATCHDOG_INTERVAL)
-
-        if stop_event.is_set():
-            break
-
-        with polling_lock:
-            if not is_polling_alive():
-                logger.warning(
-                    "Polling thread stopped. Restarting."
-                )
-                start_polling_thread_locked()
-
-
-def ensure_bot_background_services():
-    global watchdog_thread
-
-    if os.environ.get("WERKZEUG_RUN_MAIN") == "false":
-        return
-
     with polling_lock:
-        start_polling_thread_locked()
+        if is_polling_alive():
+            logger.info("Polling thread already running.")
+            return
 
-    with watchdog_lock:
-        if (
-            watchdog_thread is None
-            or not watchdog_thread.is_alive()
-        ):
-            watchdog_thread = threading.Thread(
-                target=watchdog_loop,
-                name="telegram-watchdog",
-                daemon=True,
+        if auth_failed_event.is_set():
+            logger.error(
+                "Polling disabled because authentication failed."
             )
-            watchdog_thread.start()
+            return
+
+        polling_thread = threading.Thread(
+            target=telegram_polling_loop,
+            name="telegram-polling",
+            daemon=True,
+        )
+
+        polling_thread.start()
+        logger.info("Telegram polling thread launched.")
 
 
 # ==================================================
@@ -263,7 +239,7 @@ def home():
     return jsonify({
         "name": "TEU ELITE BOT",
         "status": "running",
-        "version": "2.2.2",
+        "version": "2.3.0",
     }), 200
 
 
@@ -272,6 +248,10 @@ def health():
     return jsonify({
         "status": "ok",
         "telegram_configured": bool(BOT_TOKEN),
+        "telegram_authenticated": (
+            telegram_authenticated_event.is_set()
+        ),
+        "telegram_auth_failed": auth_failed_event.is_set(),
         "api_configured": bool(CERTVIET_API_KEY),
         "allowed_users_count": len(
             BALANCE_ALLOWED_USER_IDS
@@ -282,24 +262,32 @@ def health():
 
 @app.route("/ready", methods=["GET"])
 def ready():
+    authenticated = telegram_authenticated_event.is_set()
     active = is_polling_alive()
-    ready_status = bool(BOT_TOKEN) and active
+
+    ready_status = (
+        bool(BOT_TOKEN)
+        and authenticated
+        and active
+        and not auth_failed_event.is_set()
+    )
 
     return jsonify({
         "ready": ready_status,
+        "telegram_authenticated": authenticated,
         "polling_active": active,
     }), 200 if ready_status else 503
 
 
 # ==================================================
-# 6. CERTVIET API
+# 6. CERTVIET API - READ ONLY BALANCE
 # ==================================================
 
 class CertVietAPIError(Exception):
     pass
 
 
-def certviet_request(action: str) -> dict:
+def certviet_request(action):
     if not CERTVIET_API_KEY:
         raise CertVietAPIError(
             "API Key chưa được cấu hình."
@@ -312,7 +300,7 @@ def certviet_request(action: str) -> dict:
 
     params = {
         "api_key": CERTVIET_API_KEY,
-        "action": action,
+        "action": "get-balance",
     }
 
     try:
@@ -325,7 +313,6 @@ def certviet_request(action: str) -> dict:
         response.raise_for_status()
 
     except requests.Timeout as exc:
-        logger.warning("CertViet API timeout.")
         raise CertVietAPIError(
             "Máy chủ API phản hồi quá thời gian."
         ) from exc
@@ -337,10 +324,7 @@ def certviet_request(action: str) -> dict:
             else "unknown"
         )
 
-        logger.warning(
-            "CertViet API HTTP error: %s",
-            status,
-        )
+        logger.warning("CertViet HTTP error: %s", status)
 
         raise CertVietAPIError(
             "Máy chủ API trả về lỗi HTTP."
@@ -348,7 +332,7 @@ def certviet_request(action: str) -> dict:
 
     except requests.RequestException as exc:
         logger.warning(
-            "CertViet API connection failed: %s",
+            "CertViet connection error: %s",
             type(exc).__name__,
         )
 
@@ -392,8 +376,7 @@ def format_number(value):
         if number == 0:
             return "0"
 
-        normalized = number.normalize()
-        fixed = format(normalized, "f")
+        fixed = format(number.normalize(), "f")
 
         if "." in fixed:
             fixed = fixed.rstrip("0").rstrip(".")
@@ -415,7 +398,7 @@ def format_number(value):
 
 
 # ==================================================
-# 8. TELEGRAM HELPERS
+# 8. TELEGRAM MESSAGE HELPERS
 # ==================================================
 
 def safe_reply(message, text):
@@ -423,29 +406,17 @@ def safe_reply(message, text):
         return bot.reply_to(message, text)
 
     except Exception:
-        logger.exception(
-            "Telegram reply failed. Chat ID: %s",
-            message.chat.id,
-        )
+        logger.exception("Telegram reply failed.")
 
         try:
-            return bot.send_message(
-                message.chat.id,
-                text,
-            )
+            return bot.send_message(message.chat.id, text)
 
         except Exception:
-            logger.exception(
-                "Telegram fallback send failed."
-            )
+            logger.exception("Telegram fallback reply failed.")
             return None
 
 
-def safe_edit_or_reply(
-    original_message,
-    status_message,
-    text,
-):
+def safe_edit_or_reply(original, status_message, text):
     if status_message is not None:
         try:
             return bot.edit_message_text(
@@ -455,20 +426,18 @@ def safe_edit_or_reply(
             )
 
         except Exception:
-            logger.debug(
-                "Message edit failed; using reply."
-            )
+            logger.debug("Message edit failed; using reply.")
 
-    return safe_reply(original_message, text)
+    return safe_reply(original, text)
 
 
 def is_balance_authorized(message):
     user = message.from_user
 
-    if user is None:
-        return False
-
-    return user.id in BALANCE_ALLOWED_USER_IDS
+    return (
+        user is not None
+        and user.id in BALANCE_ALLOWED_USER_IDS
+    )
 
 
 # ==================================================
@@ -591,14 +560,7 @@ def balance_command(message):
     try:
         data = certviet_request("get-balance")
 
-        code = str(data.get("code", "")).strip()
-
-        if code != "0":
-            logger.warning(
-                "Balance request rejected. API code: %s",
-                code,
-            )
-
+        if str(data.get("code", "")).strip() != "0":
             safe_edit_or_reply(
                 message,
                 loading,
@@ -613,17 +575,9 @@ def balance_command(message):
                 "Dữ liệu số dư không đúng cấu trúc."
             )
 
-        balance = format_number(
-            raw_data.get("balance")
-        )
-
-        total = format_number(
-            raw_data.get("balance_total")
-        )
-
-        discount = format_number(
-            raw_data.get("discount")
-        )
+        balance = format_number(raw_data.get("balance"))
+        total = format_number(raw_data.get("balance_total"))
+        discount = format_number(raw_data.get("discount"))
 
         safe_edit_or_reply(
             message,
@@ -638,10 +592,7 @@ def balance_command(message):
         )
 
     except CertVietAPIError as exc:
-        logger.warning(
-            "Balance request failed: %s",
-            exc,
-        )
+        logger.warning("Balance request failed: %s", exc)
 
         safe_edit_or_reply(
             message,
@@ -650,9 +601,7 @@ def balance_command(message):
         )
 
     except Exception:
-        logger.exception(
-            "Unexpected balance command error."
-        )
+        logger.exception("Unexpected balance command error.")
 
         safe_edit_or_reply(
             message,
@@ -737,7 +686,7 @@ def unknown_command(message):
 # 19. START BACKGROUND SERVICES
 # ==================================================
 
-ensure_bot_background_services()
+start_polling()
 
 
 # ==================================================
